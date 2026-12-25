@@ -1,0 +1,12 @@
+/target/
+/.build/
+/dist/
+.env*
+__pycache__/
+*.log
+*.pem
+*.key
+*.p12
+*.p8
+*.jks
+.DS_Store
