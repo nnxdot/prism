@@ -86,6 +86,23 @@ class PrismCLI(unittest.TestCase):
         (self.project/'.env').write_text('private-marker-123')
         self.assertNotIn('private-marker-123',self.run_action('Read',{'file_path':'.env'}))
 
+    def test_edit_existing(self):
+        f = self.project/'sample.txt'
+        f.write_bytes(b'old text\r\n')
+        self.run_action('Edit',{'file_path':'sample.txt','old_string':'old','new_string':'new'},edit=True)
+        self.assertEqual(f.read_bytes(), b'new text\r\n')
+
+    def test_no_shell_even_in_edit_mode(self):
+        result = self.run_action('Bash',{'command':'echo unexpected'},edit=True)
+        self.assertIn('Tool unavailable',result)
+
+    def test_parent_is_out_of_scope(self):
+        with tempfile.TemporaryDirectory(dir=self.project.parent) as sibling:
+            other = Path(sibling)/'outside.txt'
+            other.write_text('outside-marker')
+            args = {'file_path':'../'+other.parent.name+'/outside.txt'}
+            self.assertNotIn('outside-marker', self.run_action('Read',args))
+
     def test_cli_options(self):
         self.assertIn('ollama',self.invoke('--providers').stdout)
         self.assertIn('Read-only',self.invoke('--help').stdout)

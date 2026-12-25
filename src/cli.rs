@@ -1,8 +1,5 @@
-//! One-shot CLI host. No app session, daemon, shell access, or saved credentials.
-use super::{Access, ID, PROVIDERS, RunCtx, Search, Stats, execute, valid};
-use std::{path::PathBuf, time::Duration};
-use tokio::sync::{Mutex, mpsc, watch};
-
+use super::*;
+use std::path::PathBuf;
 const HELP: &str = "Prism — inspect a project or explicitly allow file edits
 
   prism --model PROVIDER/MODEL --project DIRECTORY [--edit] [--] PROMPT
@@ -12,7 +9,7 @@ Read-only by default. --edit permits file changes without further confirmation.
 Project content may be sent to the selected provider. No shell commands.
 Use - as the prompt to read from stdin. Maximum 12 model rounds and 10 minutes.";
 
-fn context(args: &[String]) -> Result<RunCtx, String> {
+fn context(args: &[String]) -> Result<Config, String> {
     let (mut model, mut project, mut edit) = (None, None, false);
     let mut it = args.iter();
     let prompt = loop {
@@ -47,13 +44,13 @@ fn context(args: &[String]) -> Result<RunCtx, String> {
     if !cwd.is_dir() || cwd.parent().is_none() {
         return Err("Choose a project directory below the volume root.".into());
     }
-    let mut own = vec![(provider.models.to_owned(), name.to_owned(), false)];
+    let mut secret = String::new();
     if !provider.key.is_empty() {
         let key = std::env::var(provider.key)
             .ok()
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| format!("Set {} for this provider.", provider.key))?;
-        own.push((provider.key.to_owned(), key, true));
+        secret = key;
     }
     let text = if prompt == "-" {
         std::io::read_to_string(std::io::stdin()).map_err(|_| "Cannot read stdin")?
@@ -63,44 +60,23 @@ fn context(args: &[String]) -> Result<RunCtx, String> {
     if text.trim().is_empty() {
         return Err("Empty prompt".into());
     }
-    let access = if edit {
-        Access::AcceptEdits
-    } else {
-        Access::Plan
-    };
-    let search = Search {
-        path: Some(Default::default()),
-        instance: None,
-    }
-    .with_own(ID, own);
-    Ok(RunCtx {
-        thread_id: crate::util::new_id("prism-"),
+    Ok(Config {
+        provider,
+        model: name.to_owned(),
+        key: secret,
         cwd,
         text,
-        access,
-        model: Some(model),
-        fast_tier: None,
-        effort: None,
-        session: None,
-        fork_session: false,
-        attachments: vec![],
-        read_dirs: vec![],
-        linked_dirs: vec![],
-        search,
-        home: std::env::temp_dir().join(crate::util::new_id("prism-")),
-        memory: Default::default(),
-        tools: None,
-        bot_desktop: None,
-        thread_tools: None,
-        servers: vec![],
-        stop: watch::channel(false).1,
-        steer: Mutex::new(mpsc::unbounded_channel().1),
-        access_now: watch::channel(access).1,
-        access_change: Mutex::new(mpsc::unbounded_channel().1),
-        keep: None,
-        warm: None,
-        own_mcp_off: false,
+        edit,
     })
+}
+
+struct Config {
+    provider: &'static Provider,
+    model: String,
+    key: String,
+    cwd: PathBuf,
+    text: String,
+    edit: bool,
 }
 
 pub async fn run() -> Result<String, String> {
@@ -123,9 +99,58 @@ pub async fn run() -> Result<String, String> {
             .join("\n"));
     }
     let ctx = context(&args)?;
-    let mut stats = Stats::default();
-    tokio::time::timeout(Duration::from_secs(600), execute(&ctx, None, &mut stats))
+    tokio::time::timeout(Duration::from_secs(600), execute(ctx))
         .await
-        .map_err(|_| "Prism reached the 10 minute limit")??;
-    Ok(stats.answer)
+        .map_err(|_| "Prism reached the 10 minute limit")?
+}
+
+async fn execute(ctx: Config) -> Result<String, String> {
+    let session = util::new_id("prism-");
+    let req = wire::Request {
+        p: ctx.provider,
+        key: &ctx.key,
+        model: &ctx.model,
+        session: &session,
+        long_task: true,
+        effort: None,
+    };
+    let mut system = SYSTEM.replace("in Lumen.", "in the terminal.");
+    system.push_str(CODING);
+    if !ctx.edit {
+        system.push_str("\nRead-only session. Do not claim to edit files.");
+    }
+    let mut messages = vec![json!({"role":"user","content":ctx.text})];
+    let tools = project::definitions(ctx.edit);
+    let files = project::Files::default();
+    for round in 0..12 {
+        let mut stream = wire::Stream::default();
+        let available = if round == 11 { &[][..] } else { &tools[..] };
+        req.send(&system, &messages, available, &mut stream, None, |_| {})
+            .await?;
+        if stream.calls.is_empty() {
+            if stream.text.trim().is_empty() {
+                return Err("Empty provider response".into());
+            }
+            return Ok(stream.text);
+        }
+        let (calls, args) = stream.finish_parsed()?;
+        if calls.len() > 24 || round == 11 {
+            return Err("Prism CLI tool limit reached.".into());
+        }
+        messages.push(stream.assistant(ctx.provider.id, &calls));
+        for (call, args) in calls.iter().zip(args) {
+            let name = call["function"]["name"]
+                .as_str()
+                .ok_or("Missing tool name")?;
+            let mut content = files
+                .run(&ctx.cwd, name, &args, ctx.edit)
+                .unwrap_or_else(|err| format!("Tool failed: {err}"));
+            util::cap_bytes(&mut content, 64000);
+            if !ctx.key.is_empty() {
+                content = content.replace(&ctx.key, "[redacted]");
+            }
+            messages.push(json!({"role":"tool","tool_call_id":call["id"],"content":content}));
+        }
+    }
+    Err("Prism CLI request limit reached.".into())
 }
